@@ -1,27 +1,41 @@
 using System.Diagnostics;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using Microsoft.Win32;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
 using Anthropic;
 using Anthropic.Exceptions;
 using Anthropic.Models.Beta.Messages;
 
-Debug.Assert(ScreenChat.Fit(new Size(3840, 2160)) == new Size(1568, 882));
-Debug.Assert(ScreenChat.Cost(1_000_000, 1_000_000) == 0.6m);
-Debug.Assert(ScreenChat.Describe(Keys.Control | Keys.Shift | Keys.Space) == "Ctrl+Shift+Space");
-Debug.Assert(ScreenChat.Modifiers(Keys.Control | Keys.Alt | Keys.A) == 0x3);
-Application.SetHighDpiMode(HighDpiMode.PerMonitorV2); // so the screenshot is in real pixels
-Application.EnableVisualStyles();
-Application.Run(new ScreenChat());
+static class Program
+{
+    [STAThread] // WebView2 (and WinForms) need a single-threaded apartment
+    static void Main()
+    {
+        Debug.Assert(ScreenChat.Fit(new Size(3840, 2160)) == new Size(1568, 882));
+        Debug.Assert(ScreenChat.Cost(1_000_000, 1_000_000) == 0.6m);
+        Debug.Assert(ScreenChat.Describe(Keys.Control | Keys.Shift | Keys.Space) == "Ctrl+Shift+Space");
+        Debug.Assert(ScreenChat.Modifiers(Keys.Control | Keys.Alt | Keys.A) == 0x3);
+        Debug.Assert(Enum.TryParse("Control, Shift, D5", out Keys parsed) && parsed == (Keys.Control | Keys.Shift | Keys.D5)); // format the settings page sends
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2); // so the screenshot is in real pixels
+        Application.EnableVisualStyles();
+        Application.Run(new ScreenChat());
+    }
+}
 
 class ScreenChat : Form
 {
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+    [DllImport("user32.dll")] static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr w, IntPtr l);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
     const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_NOREPEAT = 0x4000;
-    const int WM_HOTKEY = 0x0312, DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    const int WM_HOTKEY = 0x0312, WM_NCLBUTTONDOWN = 0xA1, HTCAPTION = 2, DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2;
 
     const string Model = "claude-haiku-5-5";
     // shortcut: prices are for Claude Haiku 5.5 ($ per million tokens, prompts under 100K); update them if you change Model.
@@ -29,19 +43,15 @@ class ScreenChat : Form
     // Haiku can ask this smarter model for help on hard questions; you only pay Opus prices when it does.
     const string Advisor = "claude-opus-5-5";
     const decimal AdvisorInputPrice = 4m, AdvisorOutputPrice = 20m;
-
-    static readonly Color Bg = Color.FromArgb(30, 30, 30), Field = Color.FromArgb(45, 45, 45),
-        TextColor = Color.FromArgb(230, 230, 230), Muted = Color.FromArgb(150, 150, 150),
-        UserColor = Color.FromArgb(110, 170, 255), AiColor = Color.FromArgb(230, 150, 100);
-    static readonly Font Body = new("Segoe UI", 10.5f), Bold = new("Segoe UI", 10.5f, FontStyle.Bold), Small = new("Segoe UI", 9f);
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
     // Read the saved user setting directly, so a fresh setx works without restarting Visual Studio.
-    AnthropicClient client = new() { ApiKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY", EnvironmentVariableTarget.User) ?? AskForKey("Paste your Anthropic API key (platform.claude.com > API keys):") };
+    static string? SavedKey => Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY", EnvironmentVariableTarget.User);
+    AnthropicClient client = new() { ApiKey = SavedKey };
     readonly List<BetaMessageParam> history = [];
-    readonly RichTextBox log = new() { ReadOnly = true, BorderStyle = BorderStyle.None, Dock = DockStyle.Fill, BackColor = Bg, ForeColor = TextColor, Font = Body, AccessibleName = "Conversation" };
-    readonly TextBox input = new() { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, BackColor = Field, ForeColor = TextColor, Font = Body, PlaceholderText = "Ask about your screen…", AccessibleName = "Your question" };
-    readonly Label status = new() { Dock = DockStyle.Bottom, Height = 24, ForeColor = Muted, Font = Small, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(12, 0, 0, 0) };
-    readonly NotifyIcon tray = new() { Icon = SystemIcons.Application, Visible = true };
+    List<BetaContentBlockParam>? pending; // a question that failed for lack of a key; sent again once a key is saved
+    readonly WebView2 web = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(20, 21, 23) };
+    readonly NotifyIcon tray = new() { Icon = MakeIcon(), Visible = true };
     // Small settings files live in %AppData%\ScreenChat so they survive restarts and updates.
     static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ScreenChat");
     static readonly string TotalFile = Path.Combine(DataDir, "total-cost.txt"), HotkeyFile = Path.Combine(DataDir, "hotkey.txt");
@@ -51,34 +61,22 @@ class ScreenChat : Form
     public ScreenChat()
     {
         Text = "ScreenChat";
+        Icon = tray.Icon;
         TopMost = true;
         ShowInTaskbar = false;
-        FormBorderStyle = FormBorderStyle.SizableToolWindow;
+        FormBorderStyle = FormBorderStyle.None; // the page draws its own title bar
         StartPosition = FormStartPosition.Manual;
-        Size = new Size(440, 560);
-        BackColor = Bg;
-        KeyPreview = true;
-        var logPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(12, 10, 12, 6) };
-        logPanel.Controls.Add(log);
-        var inputPanel = new Panel { Dock = DockStyle.Bottom, Height = 38, BackColor = Field, Padding = new Padding(10, 9, 10, 6) };
-        inputPanel.Controls.Add(input);
-        var gear = new Button { Text = "⚙", Dock = DockStyle.Right, Width = 30, FlatStyle = FlatStyle.Flat, ForeColor = Muted, Font = Body, AccessibleName = "Settings", TabStop = false };
-        gear.FlatAppearance.BorderSize = 0;
-        gear.Click += (_, _) => OpenSettings();
-        inputPanel.Controls.Add(gear);
-        Controls.Add(logPanel);   // Fill is added first so the docked bottom bars keep their space
-        Controls.Add(inputPanel);
-        Controls.Add(status);
+        Size = new Size(420, 640);
+        BackColor = web.DefaultBackgroundColor;
+        Controls.Add(web);
         tray.ContextMenuStrip = new ContextMenuStrip();
         tray.ContextMenuStrip.Items.Add("Settings…", null, (_, _) => OpenSettings());
         tray.DoubleClick += (_, _) => OpenSettings();
         tray.ContextMenuStrip.Items.Add("Exit", null, (_, _) => { tray.Visible = false; Application.Exit(); });
-        input.KeyDown += async (_, e) => { if (e.KeyCode == Keys.Enter && input.Text.Trim() is { Length: > 0 } q) { e.SuppressKeyPress = true; input.Clear(); await Ask([new BetaTextBlockParam { Text = q }], q); } };
-        KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
         FormClosing += (_, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         CreateHandle(); // start hidden; the handle is needed for the hotkey
-        int dark = 1;
-        DwmSetWindowAttribute(Handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int)); // dark title bar on Windows 10/11
+        int round = DWMWCP_ROUND;
+        DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int)); // rounded corners on Windows 11
         if (!RegisterHotkey(hotkey))
             MessageBox.Show($"{Describe(hotkey)} is already used by another app.\nRight-click the ScreenChat tray icon > Settings to pick another hotkey.", "ScreenChat");
     }
@@ -96,58 +94,6 @@ class ScreenChat : Form
         new[] { keys.HasFlag(Keys.Control) ? "Ctrl" : null, keys.HasFlag(Keys.Alt) ? "Alt" : null, keys.HasFlag(Keys.Shift) ? "Shift" : null, (keys & Keys.KeyCode).ToString() }
         .Where(p => p != null));
 
-    void OpenSettings()
-    {
-        var chosen = hotkey;
-        var hint = new Label { Text = "Hotkey: click the box, then press your new shortcut\n(use at least one of Ctrl, Alt or Shift)", AutoSize = true, Margin = new Padding(0, 0, 0, 6) };
-        var box = new TextBox { Text = Describe(hotkey), ReadOnly = true, Width = 300, BackColor = Field, ForeColor = TextColor, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Hotkey" };
-        box.KeyDown += (_, e) =>
-        {
-            e.SuppressKeyPress = true;
-            if (e.Modifiers != Keys.None && e.KeyCode is not (Keys.ControlKey or Keys.ShiftKey or Keys.Menu))
-                box.Text = Describe(chosen = e.KeyData);
-        };
-        Button Btn(string text) => new() { Text = text, AutoSize = true, FlatStyle = FlatStyle.Flat, BackColor = Field, Margin = new Padding(0, 12, 8, 0) };
-        // Windows starts every program listed under this registry key when you sign in.
-        using var run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-        var startup = new CheckBox { Text = "Start with Windows", AutoSize = true, Checked = run.GetValue("ScreenChat") != null, Margin = new Padding(0, 12, 0, 0) };
-        var apiKey = Btn("Change API key…");
-        apiKey.Click += (_, _) => { if (AskForKey("Paste your Anthropic API key (platform.claude.com > API keys):") is { } key) client = new() { ApiKey = key }; };
-        var save = Btn("Save");
-        save.DialogResult = DialogResult.OK;
-        var cancel = Btn("Cancel");
-        cancel.DialogResult = DialogResult.Cancel;
-        var buttons = new FlowLayoutPanel { AutoSize = true, Controls = { save, cancel } };
-        using var dlg = new Form
-        {
-            Text = "ScreenChat settings",
-            FormBorderStyle = FormBorderStyle.FixedToolWindow,
-            StartPosition = FormStartPosition.CenterScreen,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Bg,
-            ForeColor = TextColor,
-            Font = Body,
-            TopMost = true,
-            AcceptButton = save,
-            CancelButton = cancel,
-            Controls = { new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, Padding = new Padding(14), Controls = { hint, box, startup, apiKey, buttons } } },
-        };
-        UnregisterHotKey(Handle, 1); // so pressing the current hotkey in the box doesn't take a screenshot
-        var ok = dlg.ShowDialog() == DialogResult.OK;
-        if (ok && startup.Checked) run.SetValue("ScreenChat", $"\"{Environment.ProcessPath}\"");
-        if (ok && !startup.Checked) run.DeleteValue("ScreenChat", false);
-        if (ok && chosen != hotkey && RegisterHotkey(chosen))
-        {
-            hotkey = chosen;
-            Directory.CreateDirectory(DataDir);
-            File.WriteAllText(HotkeyFile, hotkey.ToString());
-            return;
-        }
-        if (ok && chosen != hotkey) MessageBox.Show($"{Describe(chosen)} is already used by another app. Keeping {Describe(hotkey)}.", "ScreenChat");
-        RegisterHotkey(hotkey);
-    }
-
     bool shown; // stays hidden until the first hotkey press
     protected override void SetVisibleCore(bool value) => base.SetVisibleCore(shown && value);
 
@@ -157,64 +103,172 @@ class ScreenChat : Form
         if (m.Msg == WM_HOTKEY) OnHotkey();
     }
 
-    async void OnHotkey()
+    // The page loads once, the first time the window opens.
+    Task? ready;
+    readonly TaskCompletionSource loaded = new();
+    async Task LoadPage()
     {
-        var screen = Screen.FromPoint(Cursor.Position);
-        Hide(); // keep our own window out of the screenshot
-        var png = Screenshot(screen.Bounds);
-        history.Clear();
-        log.Clear();
-        chatCost = 0;
+        var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(DataDir, "WebView2"));
+        await web.EnsureCoreWebView2Async(env);
+        var s = web.CoreWebView2.Settings;
+        s.AreDevToolsEnabled = s.AreDefaultContextMenusEnabled = s.AreBrowserAcceleratorKeysEnabled = s.IsZoomControlEnabled = s.IsStatusBarEnabled = false;
+        web.WebMessageReceived += (_, e) => OnPageMessage(JsonDocument.Parse(e.WebMessageAsJson).RootElement);
+        web.CoreWebView2.NavigateToString(Ui.Html);
+        await loaded.Task;
+        Post(new { type = "hotkey", text = Describe(hotkey) });
+        PostCost();
+    }
+
+    void Post(object message) => web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(message));
+    void PostCost() => Post(new { type = "cost", chat = $"${chatCost:0.000}", total = $"${totalCost:0.000}" });
+
+    async Task<bool> Open(Screen screen)
+    {
         Location = new Point(screen.WorkingArea.Right - Width - 12, screen.WorkingArea.Bottom - Height - 12);
         shown = true;
         Show();
         Activate();
-        input.Focus();
-        await Ask([
-            new BetaImageBlockParam { Source = new BetaBase64ImageSource { Data = Convert.ToBase64String(png), MediaType = MediaType.ImagePng } },
-            new BetaTextBlockParam { Text = "Here is my screen right now. In one or two sentences, say what you see and offer to help." },
-        ], "📷 Screenshot sent");
+        try { await (ready ??= LoadPage()); }
+        catch (Exception ex)
+        {
+            ready = null;
+            Hide();
+            MessageBox.Show($"ScreenChat couldn't draw its window: {ex.Message}\n\nInstalling the Microsoft Edge WebView2 Runtime usually fixes this.", "ScreenChat");
+            return false;
+        }
+        web.Focus();
+        Post(new { type = "focus" });
+        return true;
     }
 
-    async Task Ask(List<BetaContentBlockParam> content, string label)
+    async void OnHotkey()
     {
-        Append("You", UserColor, label);
+        var screen = Screen.FromPoint(Cursor.Position);
+        Hide(); // keep our own window out of the screenshot
+        var png = Convert.ToBase64String(Screenshot(screen.Bounds));
+        history.Clear();
+        chatCost = 0;
+        pending = null;
+        if (!await Open(screen)) return;
+        Post(new { type = "reset" });
+        Post(new { type = "shot", src = "data:image/png;base64," + png });
+        PostCost();
+        await Ask([
+            new BetaImageBlockParam { Source = new BetaBase64ImageSource { Data = png, MediaType = MediaType.ImagePng } },
+            new BetaTextBlockParam { Text = "Here is my screen right now. In one or two sentences, say what you see and offer to help." },
+        ]);
+    }
+
+    // Camera button: a fresh screenshot added to the same chat, with the typed question if there is one.
+    async void Snap(string? question)
+    {
+        var screen = Screen.FromControl(this);
+        Hide();
+        await Task.Delay(250); // give Windows a moment to actually remove the window from the screen
+        var png = Convert.ToBase64String(Screenshot(screen.Bounds));
+        Show();
+        Activate();
+        Post(new { type = "shot", src = "data:image/png;base64," + png });
+        await Ask([
+            new BetaImageBlockParam { Source = new BetaBase64ImageSource { Data = png, MediaType = MediaType.ImagePng } },
+            new BetaTextBlockParam { Text = string.IsNullOrWhiteSpace(question) ? "Here is my screen now. In one or two sentences, say what you see and offer to help." : question },
+        ]);
+    }
+
+    async void OpenSettings()
+    {
+        if (await Open(Screen.FromPoint(Cursor.Position))) PostSettings(welcome: false);
+    }
+
+    void PostSettings(bool welcome)
+    {
+        using var run = Registry.CurrentUser.CreateSubKey(RunKey);
+        Post(new { type = "settings", hotkey = Describe(hotkey), startup = run.GetValue("ScreenChat") != null, hasKey = !string.IsNullOrWhiteSpace(SavedKey), welcome });
+    }
+
+    void OnPageMessage(JsonElement m)
+    {
+        switch (m.GetProperty("type").GetString())
+        {
+            case "ready": loaded.TrySetResult(); break;
+            case "ask" when m.GetProperty("text").GetString() is { Length: > 0 } q: _ = Ask([new BetaTextBlockParam { Text = q }]); break;
+            case "hide": Hide(); break;
+            case "snap": Snap(m.GetProperty("text").GetString()); break;
+            case "drag": ReleaseCapture(); SendMessage(Handle, WM_NCLBUTTONDOWN, HTCAPTION, IntPtr.Zero); break;
+            case "settings": PostSettings(welcome: false); break;
+            // While the hotkey box is focused, turn the hotkey off so pressing it there doesn't take a screenshot.
+            case "capture": if (m.GetProperty("on").GetBoolean()) UnregisterHotKey(Handle, 1); else RegisterHotkey(hotkey); break;
+            case "console": Process.Start(new ProcessStartInfo("https://platform.claude.com/settings/keys") { UseShellExecute = true }); break;
+            case "save": Save(m); break;
+        }
+    }
+
+    void Save(JsonElement m)
+    {
+        // Windows starts every program listed under this registry key when you sign in.
+        using (var run = Registry.CurrentUser.CreateSubKey(RunKey))
+            if (m.GetProperty("startup").GetBoolean()) run.SetValue("ScreenChat", $"\"{Environment.ProcessPath}\"");
+            else run.DeleteValue("ScreenChat", false);
+        var key = m.GetProperty("key").GetString()?.Trim();
+        if (!string.IsNullOrEmpty(key))
+        {
+            // Saved the same place setx does, so future runs see it too.
+            Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", key, EnvironmentVariableTarget.User);
+            client = new() { ApiKey = key };
+        }
+        if (Enum.TryParse(m.GetProperty("hotkey").GetString(), out Keys chosen) && chosen != hotkey)
+        {
+            UnregisterHotKey(Handle, 1);
+            if (Modifiers(chosen) == 0 || !RegisterHotkey(chosen))
+            {
+                RegisterHotkey(hotkey);
+                Post(new { type = "settings-error", text = $"{Describe(chosen)} is already used by another app. Try a different shortcut." });
+                return;
+            }
+            hotkey = chosen;
+            Directory.CreateDirectory(DataDir);
+            File.WriteAllText(HotkeyFile, hotkey.ToString());
+            Post(new { type = "hotkey", text = Describe(hotkey) });
+        }
+        Post(new { type = "saved" });
+        if (!string.IsNullOrEmpty(key) && pending is { } retry) _ = Ask(retry);
+    }
+
+    async Task Ask(List<BetaContentBlockParam> content)
+    {
         history.Add(new BetaUserMessageParam { Content = content });
-        input.Enabled = false;
-        status.Text = "Thinking…";
+        pending = null;
+        Post(new { type = "busy", value = true });
         try
         {
-            BetaMessage resp;
-            try { resp = await Send(); }
-            // No key, or it was deleted or expired: ask for a new one and try once more.
-            catch (AnthropicUnauthorizedException) when (AskForKey("Your API key is missing, expired or deleted.\nPaste a new one (platform.claude.com > API keys):") is { } key)
-            {
-                client = new() { ApiKey = key };
-                resp = await Send();
-            }
+            var resp = await Send();
             history.Add(new BetaAssistantMessageParam { Content = resp.Content.Select(b => new BetaContentBlockParam(b.Json)).ToList() });
             var text = string.Join("\n", resp.Content.Select(b => b.Value).OfType<BetaTextBlock>().Select(t => t.Text));
             var advisorUsage = resp.Usage.Iterations?.Select(i => i.Value).OfType<BetaAdvisorMessageIterationUsage>().ToList() ?? [];
-            // shortcut: a paused turn (stop reason pause_turn) is shown as-is instead of resumed; resume it if that shows up in practice.
-            Append(advisorUsage.Count > 0 ? "Claude (asked Opus for help)" : "Claude", AiColor, text.Length > 0 ? text : $"(no answer, stop reason: {resp.StopReason})");
             var cost = Cost(resp.Usage.InputTokens, resp.Usage.OutputTokens)
                 + advisorUsage.Sum(a => (a.InputTokens * AdvisorInputPrice + a.OutputTokens * AdvisorOutputPrice) / 1_000_000m);
             chatCost += cost;
             totalCost += cost;
             Directory.CreateDirectory(DataDir);
             File.WriteAllText(TotalFile, totalCost.ToString(CultureInfo.InvariantCulture));
+            Post(new { type = "busy", value = false });
+            // shortcut: a paused turn (stop reason pause_turn) is shown as-is instead of resumed; resume it if that shows up in practice.
+            Post(new { type = "assistant", text = text.Length > 0 ? text : $"(no answer, stop reason: {resp.StopReason})", opus = advisorUsage.Count > 0 });
         }
         catch (Exception ex)
         {
             history.RemoveAt(history.Count - 1); // let the user retry without a dangling turn
-            Append("Error", Color.IndianRed, ex.Message);
+            Post(new { type = "busy", value = false });
+            if (ex is AnthropicUnauthorizedException)
+            {
+                // No key, or it was deleted or expired: ask for a new one and resend this question after Save.
+                pending = content;
+                Post(new { type = "error", text = "Your API key is missing, expired or deleted. Paste a new one in Settings." });
+                PostSettings(welcome: true);
+            }
+            else Post(new { type = "error", text = ex.Message });
         }
-        finally
-        {
-            status.Text = $"This chat: ${chatCost:0.000}   ·   All time: ${totalCost:0.000}";
-            input.Enabled = true;
-            input.Focus();
-        }
+        PostCost();
     }
 
     Task<BetaMessage> Send() => client.Beta.Messages.Create(new MessageCreateParams
@@ -228,30 +282,26 @@ class ScreenChat : Form
         Messages = history,
     });
 
-    void Append(string who, Color color, string text)
-    {
-        log.SelectionStart = log.TextLength;
-        log.SelectionFont = Bold;
-        log.SelectionColor = color;
-        log.AppendText(who + "\n");
-        log.SelectionFont = Body;
-        log.SelectionColor = TextColor;
-        log.AppendText(text + "\n\n");
-        log.ScrollToCaret();
-    }
-
-    // Saves the key the same place setx does, so future runs see it too.
-    static string? AskForKey(string message)
-    {
-        var key = Microsoft.VisualBasic.Interaction.InputBox(message, "ScreenChat").Trim();
-        if (key.Length == 0) return null; // cancelled
-        Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", key, EnvironmentVariableTarget.User);
-        return key;
-    }
-
     // Estimate from token counts; the Console's Usage page has the exact bill.
     public static decimal Cost(long inputTokens, long outputTokens) =>
         (inputTokens * InputPrice + outputTokens * OutputPrice) / 1_000_000m;
+
+    // The tray icon: the same sparkle as the window's logo, drawn in code so no .ico file is needed.
+    static Icon MakeIcon()
+    {
+        using var bmp = new Bitmap(32, 32);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using var box = new GraphicsPath();
+        box.AddArc(0, 0, 12, 12, 180, 90); box.AddArc(19, 0, 12, 12, 270, 90); box.AddArc(19, 19, 12, 12, 0, 90); box.AddArc(0, 19, 12, 12, 90, 90);
+        using var blue = new SolidBrush(Color.FromArgb(59, 111, 212));
+        g.FillPath(blue, box);
+        using var star = new GraphicsPath();
+        star.AddBezier(16, 5, 17, 12, 20, 15, 27, 16); star.AddBezier(27, 16, 20, 17, 17, 20, 16, 27);
+        star.AddBezier(16, 27, 15, 20, 12, 17, 5, 16); star.AddBezier(5, 16, 12, 15, 15, 12, 16, 5);
+        g.FillPath(Brushes.White, star);
+        return Icon.FromHandle(bmp.GetHicon());
+    }
 
     static byte[] Screenshot(Rectangle area)
     {
