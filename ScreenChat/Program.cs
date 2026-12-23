@@ -2,12 +2,15 @@ using System.Diagnostics;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using Microsoft.Win32;
 using Anthropic;
 using Anthropic.Exceptions;
 using Anthropic.Models.Beta.Messages;
 
 Debug.Assert(ScreenChat.Fit(new Size(3840, 2160)) == new Size(1568, 882));
 Debug.Assert(ScreenChat.Cost(1_000_000, 1_000_000) == 0.6m);
+Debug.Assert(ScreenChat.Describe(Keys.Control | Keys.Shift | Keys.Space) == "Ctrl+Shift+Space");
+Debug.Assert(ScreenChat.Modifiers(Keys.Control | Keys.Alt | Keys.A) == 0x3);
 Application.SetHighDpiMode(HighDpiMode.PerMonitorV2); // so the screenshot is in real pixels
 Application.EnableVisualStyles();
 Application.Run(new ScreenChat());
@@ -15,8 +18,9 @@ Application.Run(new ScreenChat());
 class ScreenChat : Form
 {
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
-    const uint MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_NOREPEAT = 0x4000;
+    const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_NOREPEAT = 0x4000;
     const int WM_HOTKEY = 0x0312, DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
 
     const string Model = "claude-haiku-5-5";
@@ -37,9 +41,11 @@ class ScreenChat : Form
     readonly RichTextBox log = new() { ReadOnly = true, BorderStyle = BorderStyle.None, Dock = DockStyle.Fill, BackColor = Bg, ForeColor = TextColor, Font = Body, AccessibleName = "Conversation" };
     readonly TextBox input = new() { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, BackColor = Field, ForeColor = TextColor, Font = Body, PlaceholderText = "Ask about your screen…", AccessibleName = "Your question" };
     readonly Label status = new() { Dock = DockStyle.Bottom, Height = 24, ForeColor = Muted, Font = Small, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(12, 0, 0, 0) };
-    readonly NotifyIcon tray = new() { Icon = SystemIcons.Application, Text = "ScreenChat (Ctrl+Shift+Space)", Visible = true };
-    // The all-time total lives in a small file so it survives restarts (%AppData%\ScreenChat\total-cost.txt).
-    static readonly string TotalFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ScreenChat", "total-cost.txt");
+    readonly NotifyIcon tray = new() { Icon = SystemIcons.Application, Visible = true };
+    // Small settings files live in %AppData%\ScreenChat so they survive restarts and updates.
+    static readonly string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ScreenChat");
+    static readonly string TotalFile = Path.Combine(DataDir, "total-cost.txt"), HotkeyFile = Path.Combine(DataDir, "hotkey.txt");
+    Keys hotkey = File.Exists(HotkeyFile) && Enum.TryParse(File.ReadAllText(HotkeyFile), out Keys k) ? k : Keys.Control | Keys.Shift | Keys.Space;
     decimal chatCost, totalCost = File.Exists(TotalFile) && decimal.TryParse(File.ReadAllText(TotalFile), CultureInfo.InvariantCulture, out var t) ? t : 0;
 
     public ScreenChat()
@@ -56,11 +62,16 @@ class ScreenChat : Form
         logPanel.Controls.Add(log);
         var inputPanel = new Panel { Dock = DockStyle.Bottom, Height = 38, BackColor = Field, Padding = new Padding(10, 9, 10, 6) };
         inputPanel.Controls.Add(input);
+        var gear = new Button { Text = "⚙", Dock = DockStyle.Right, Width = 30, FlatStyle = FlatStyle.Flat, ForeColor = Muted, Font = Body, AccessibleName = "Settings", TabStop = false };
+        gear.FlatAppearance.BorderSize = 0;
+        gear.Click += (_, _) => OpenSettings();
+        inputPanel.Controls.Add(gear);
         Controls.Add(logPanel);   // Fill is added first so the docked bottom bars keep their space
         Controls.Add(inputPanel);
         Controls.Add(status);
         tray.ContextMenuStrip = new ContextMenuStrip();
-        tray.ContextMenuStrip.Items.Add("Change API key…", null, (_, _) => { if (AskForKey("Paste your Anthropic API key (platform.claude.com > API keys):") is { } key) client = new() { ApiKey = key }; });
+        tray.ContextMenuStrip.Items.Add("Settings…", null, (_, _) => OpenSettings());
+        tray.DoubleClick += (_, _) => OpenSettings();
         tray.ContextMenuStrip.Items.Add("Exit", null, (_, _) => { tray.Visible = false; Application.Exit(); });
         input.KeyDown += async (_, e) => { if (e.KeyCode == Keys.Enter && input.Text.Trim() is { Length: > 0 } q) { e.SuppressKeyPress = true; input.Clear(); await Ask([new BetaTextBlockParam { Text = q }], q); } };
         KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
@@ -68,11 +79,73 @@ class ScreenChat : Form
         CreateHandle(); // start hidden; the handle is needed for the hotkey
         int dark = 1;
         DwmSetWindowAttribute(Handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int)); // dark title bar on Windows 10/11
-        if (!RegisterHotKey(Handle, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, (uint)Keys.Space))
+        if (!RegisterHotkey(hotkey))
+            MessageBox.Show($"{Describe(hotkey)} is already used by another app.\nRight-click the ScreenChat tray icon > Settings to pick another hotkey.", "ScreenChat");
+    }
+
+    bool RegisterHotkey(Keys keys)
+    {
+        tray.Text = $"ScreenChat ({Describe(keys)})";
+        return RegisterHotKey(Handle, 1, Modifiers(keys) | MOD_NOREPEAT, (uint)(keys & Keys.KeyCode));
+    }
+
+    public static uint Modifiers(Keys keys) =>
+        (keys.HasFlag(Keys.Alt) ? MOD_ALT : 0) | (keys.HasFlag(Keys.Control) ? MOD_CONTROL : 0) | (keys.HasFlag(Keys.Shift) ? MOD_SHIFT : 0);
+
+    public static string Describe(Keys keys) => string.Join("+",
+        new[] { keys.HasFlag(Keys.Control) ? "Ctrl" : null, keys.HasFlag(Keys.Alt) ? "Alt" : null, keys.HasFlag(Keys.Shift) ? "Shift" : null, (keys & Keys.KeyCode).ToString() }
+        .Where(p => p != null));
+
+    void OpenSettings()
+    {
+        var chosen = hotkey;
+        var hint = new Label { Text = "Hotkey: click the box, then press your new shortcut\n(use at least one of Ctrl, Alt or Shift)", AutoSize = true, Margin = new Padding(0, 0, 0, 6) };
+        var box = new TextBox { Text = Describe(hotkey), ReadOnly = true, Width = 300, BackColor = Field, ForeColor = TextColor, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Hotkey" };
+        box.KeyDown += (_, e) =>
         {
-            MessageBox.Show("Ctrl+Shift+Space is already used by another app.", "ScreenChat");
-            Environment.Exit(1);
+            e.SuppressKeyPress = true;
+            if (e.Modifiers != Keys.None && e.KeyCode is not (Keys.ControlKey or Keys.ShiftKey or Keys.Menu))
+                box.Text = Describe(chosen = e.KeyData);
+        };
+        Button Btn(string text) => new() { Text = text, AutoSize = true, FlatStyle = FlatStyle.Flat, BackColor = Field, Margin = new Padding(0, 12, 8, 0) };
+        // Windows starts every program listed under this registry key when you sign in.
+        using var run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
+        var startup = new CheckBox { Text = "Start with Windows", AutoSize = true, Checked = run.GetValue("ScreenChat") != null, Margin = new Padding(0, 12, 0, 0) };
+        var apiKey = Btn("Change API key…");
+        apiKey.Click += (_, _) => { if (AskForKey("Paste your Anthropic API key (platform.claude.com > API keys):") is { } key) client = new() { ApiKey = key }; };
+        var save = Btn("Save");
+        save.DialogResult = DialogResult.OK;
+        var cancel = Btn("Cancel");
+        cancel.DialogResult = DialogResult.Cancel;
+        var buttons = new FlowLayoutPanel { AutoSize = true, Controls = { save, cancel } };
+        using var dlg = new Form
+        {
+            Text = "ScreenChat settings",
+            FormBorderStyle = FormBorderStyle.FixedToolWindow,
+            StartPosition = FormStartPosition.CenterScreen,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Bg,
+            ForeColor = TextColor,
+            Font = Body,
+            TopMost = true,
+            AcceptButton = save,
+            CancelButton = cancel,
+            Controls = { new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, Padding = new Padding(14), Controls = { hint, box, startup, apiKey, buttons } } },
+        };
+        UnregisterHotKey(Handle, 1); // so pressing the current hotkey in the box doesn't take a screenshot
+        var ok = dlg.ShowDialog() == DialogResult.OK;
+        if (ok && startup.Checked) run.SetValue("ScreenChat", $"\"{Environment.ProcessPath}\"");
+        if (ok && !startup.Checked) run.DeleteValue("ScreenChat", false);
+        if (ok && chosen != hotkey && RegisterHotkey(chosen))
+        {
+            hotkey = chosen;
+            Directory.CreateDirectory(DataDir);
+            File.WriteAllText(HotkeyFile, hotkey.ToString());
+            return;
         }
+        if (ok && chosen != hotkey) MessageBox.Show($"{Describe(chosen)} is already used by another app. Keeping {Describe(hotkey)}.", "ScreenChat");
+        RegisterHotkey(hotkey);
     }
 
     bool shown; // stays hidden until the first hotkey press
@@ -128,7 +201,7 @@ class ScreenChat : Form
                 + advisorUsage.Sum(a => (a.InputTokens * AdvisorInputPrice + a.OutputTokens * AdvisorOutputPrice) / 1_000_000m);
             chatCost += cost;
             totalCost += cost;
-            Directory.CreateDirectory(Path.GetDirectoryName(TotalFile)!);
+            Directory.CreateDirectory(DataDir);
             File.WriteAllText(TotalFile, totalCost.ToString(CultureInfo.InvariantCulture));
         }
         catch (Exception ex)
