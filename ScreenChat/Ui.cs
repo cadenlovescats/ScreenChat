@@ -25,9 +25,12 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .title { flex: 1; min-width: 0; }
 .title b { display: block; font-size: 15px; font-weight: 600; letter-spacing: .2px; }
 .title span { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.title select { display: block; margin-left: -4px; max-width: 100%; font: inherit; font-size: 12px; color: var(--muted); background: var(--bg); border: 0; border-radius: 5px; padding: 1px 2px; cursor: pointer; }
+.title select:hover { color: var(--text); background: var(--surface2); }
+.title select:disabled { opacity: .5; cursor: default; }
 .icon { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; color: var(--muted); transition: background .15s, color .15s; }
 .icon:hover { background: var(--surface2); color: var(--text); }
-.icon:focus-visible, .primary:focus-visible, .chip:focus-visible, .hk:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+.icon:focus-visible, .title select:focus-visible, .primary:focus-visible, .chip:focus-visible, .hk:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
 .icon svg { width: 18px; height: 18px; }
  
 /* conversation */
@@ -57,6 +60,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .dots i:nth-child(2) { animation-delay: .15s; } .dots i:nth-child(3) { animation-delay: .3s; }
 @keyframes bounce { 0%, 80%, 100% { transform: translateY(0); opacity: .4; } 40% { transform: translateY(-3px); opacity: 1; } }
 .err { background: rgba(255,93,108,.09); border: 1px solid rgba(255,93,108,.3); color: #ffb3ba; padding: 10px 13px; border-radius: 8px; font-size: 13px; user-select: text; }
+.note { font-size: 12px; color: var(--muted); border-left: 2px solid var(--accent); padding: 2px 0 2px 10px; }
 .empty { margin: auto; text-align: center; padding: 20px; color: var(--muted); }
 .empty .logo { width: 44px; height: 44px; border-radius: 10px; margin: 0 auto 18px; }
 .empty .logo svg { width: 24px; height: 24px; }
@@ -75,6 +79,7 @@ textarea { flex: 1; resize: none; border: 0; outline: 0; background: none; color
 textarea::placeholder { color: var(--dim); }
 .snap { width: 34px; height: 34px; border-radius: 7px; color: var(--muted); display: grid; place-items: center; flex: none; transition: background .15s, color .15s; }
 .snap:hover { background: var(--surface2); color: var(--text); }
+.snap[aria-pressed=true] { background: var(--accent); color: #fff; }
 .snap:disabled { opacity: .4; cursor: default; background: none; }
 .snap svg { width: 18px; height: 18px; }
 .snap:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
@@ -127,7 +132,7 @@ input[type=password]:focus { border-color: var(--accent2); box-shadow: 0 0 0 4px
 <div class="app">
   <header class="bar" id="bar">
     <div class="logo"><svg viewBox="0 0 24 24"><path fill="#fff" d="M12 2.5c.7 5.2 4.3 8.8 9.5 9.5-5.2.7-8.8 4.3-9.5 9.5-.7-5.2-4.3-8.8-9.5-9.5 5.2-.7 8.8-4.3 9.5-9.5z"/></svg></div>
-    <div class="title"><b>ScreenChat</b><span>Haiku 5.5 · Opus on call</span></div>
+    <div class="title"><b>ScreenChat</b><select id="model" aria-label="AI model"></select></div>
     <button class="icon" id="gear" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
     <button class="icon" id="close" title="Hide (Esc)" aria-label="Hide"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
   </header>
@@ -144,6 +149,7 @@ input[type=password]:focus { border-color: var(--accent2); box-shadow: 0 0 0 4px
   <footer class="foot">
     <div class="composer">
       <button class="snap" id="snap" title="New screenshot (sends what you typed with it)" aria-label="Take a new screenshot"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button>
+      <button class="snap" id="control" aria-pressed="false" title="Let Claude use your mouse and keyboard in this chat" aria-label="Screen control"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l14 8-6 1.8L10 19z"/></svg></button>
       <textarea id="q" rows="1" placeholder="Ask about your screen…" aria-label="Your question"></textarea>
       <button class="send" id="send" aria-label="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
     </div>
@@ -173,7 +179,7 @@ input[type=password]:focus { border-color: var(--accent2); box-shadow: 0 0 0 4px
       </div>
       <div class="serr" id="serr" role="alert"></div>
       <button class="primary" id="save">Save</button>
-      <div class="ver">ScreenChat 1.2</div>
+      <div class="ver">ScreenChat 1.3</div>
     </div>
   </section>
   <div class="toast" id="toast" role="status"></div>
@@ -212,7 +218,7 @@ function copyText(t) {
   const a = el('textarea'); a.value = t; document.body.append(a); a.select(); document.execCommand('copy'); a.remove();
 }
 function setBusy(v) {
-  busy = v; send.disabled = $('snap').disabled = v;
+  busy = v; send.disabled = $('snap').disabled = $('control').disabled = $('model').disabled = v;
   thinking?.remove(); thinking = null;
   if (v) {
     thinking = el('div', 'msg ai thinking'); const b = el('div', 'bubble'), d = el('span', 'dots');
@@ -243,11 +249,13 @@ $('snap').addEventListener('click', () => {
   if (text) addUser(text);
   q.value = ''; grow(); post({ type: 'snap', text });
 });
+$('model').addEventListener('change', e => { post({ type: 'model', id: e.target.value }); e.target.title = e.target.selectedOptions[0].title; q.focus(); });
+$('control').addEventListener('click', e => { post({ type: 'control', on: e.currentTarget.getAttribute('aria-pressed') !== 'true' }); q.focus(); });
 $('close').addEventListener('click', () => post({ type: 'hide' }));
 $('gear').addEventListener('click', () => post({ type: 'settings' }));
 $('back').addEventListener('click', () => { panel.classList.remove('open'); q.focus(); });
 $('console').addEventListener('click', e => { e.preventDefault(); post({ type: 'console' }); });
-for (const h of [$('bar'), $('shead')]) h.addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('button')) post({ type: 'drag' }); });
+for (const h of [$('bar'), $('shead')]) h.addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('button, select')) post({ type: 'drag' }); });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
   if (panel.classList.contains('open')) { panel.classList.remove('open'); q.focus(); } else post({ type: 'hide' });
@@ -275,11 +283,18 @@ $('save').addEventListener('click', () => {
  
 window.chrome.webview.addEventListener('message', ({ data: m }) => {
   switch (m.type) {
-    case 'reset': log.replaceChildren(); $('chips').replaceChildren(); asked = false; panel.classList.remove('open'); break;
+    case 'reset': log.replaceChildren(); $('chips').replaceChildren(); asked = false; $('control').setAttribute('aria-pressed', false); panel.classList.remove('open'); break;
     case 'shot': addShot(m.src); break;
     case 'busy': setBusy(m.value); break;
     case 'assistant': addAi(m.text, m.opus); showChips(); break;
     case 'error': add(el('div', 'err', m.text)); break;
+    case 'control': $('control').setAttribute('aria-pressed', m.on); add(el('div', 'note', m.text)); break;
+    case 'models': {
+      const box = $('model');
+      box.replaceChildren(...m.list.map(x => { const o = el('option', null, x.name); o.value = x.id; o.title = x.price; return o; }));
+      box.value = m.selected; box.title = box.selectedOptions[0].title;
+      break;
+    }
     case 'cost': $('cc').textContent = m.chat; $('ct').textContent = m.total; break;
     case 'focus': if (!panel.classList.contains('open')) q.focus(); break;
     case 'hotkey': current = m.text; $('hkhint')?.replaceChildren(kbds(current.split('+'))); break;

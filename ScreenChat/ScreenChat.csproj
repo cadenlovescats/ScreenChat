@@ -1,16 +1,18 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
-  <PropertyGroup>
-    <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
-    <Nullable>enable</Nullable>
-    <UseWindowsForms>true</UseWindowsForms>
-    <ImplicitUsings>enable</ImplicitUsings>
-  </PropertyGroup>
+	<PropertyGroup>
+		<OutputType>WinExe</OutputType>
+		<TargetFramework>net10.0-windows</TargetFramework>
+		<Nullable>enable</Nullable>
+		<UseWindowsForms>true</UseWindowsForms>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<!-- Packs WebView2Loader.dll inside the single exe, so the zip only needs ScreenChat.exe -->
+		<IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+	</PropertyGroup>
 
-  <ItemGroup>
-    <PackageReference Include="Anthropic" Version="13.23.0" />
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
-  </ItemGroup>
+	<ItemGroup>
+		<PackageReference Include="Anthropic" Version="13.23.0" />
+		<PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
+	</ItemGroup>
 
 </Project>
