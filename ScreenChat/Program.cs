@@ -58,6 +58,8 @@ class ScreenChat : Form
     static readonly AiModel Advisor = new("claude-opus-5-5", "Opus 5.5", 4m, 20m, 0.20m);
     const int MaxSteps = 30; // screen control pauses after this many rounds, so a confused Claude can't run up a bill
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    // Where Windows notes that a startup app was switched off in Task Manager (first byte odd = off).
+    const string RunSwitchKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
     // Read the saved user setting directly, so a fresh setx works without restarting Visual Studio.
     static string? SavedKey => Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY", EnvironmentVariableTarget.User);
@@ -91,6 +93,8 @@ class ScreenChat : Form
         tray.DoubleClick += (_, _) => OpenSettings();
         tray.ContextMenuStrip.Items.Add("Exit", null, (_, _) => { tray.Visible = false; Application.Exit(); });
         FormClosing += (_, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
+        // Start with Windows points at one exact exe. After an update or a move, point it at the copy running now (but not at a Visual Studio debug run).
+        if (!Debugger.IsAttached && StartsWithWindows()) SetStartsWithWindows(true);
         CreateHandle(); // start hidden; the handle is needed for the hotkey
         int round = DWMWCP_ROUND;
         DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int)); // rounded corners on Windows 11
@@ -203,8 +207,7 @@ class ScreenChat : Form
 
     void PostSettings(bool welcome)
     {
-        using var run = Registry.CurrentUser.CreateSubKey(RunKey);
-        Post(new { type = "settings", hotkey = Describe(hotkey), startup = run.GetValue("ScreenChat") != null, hasKey = !string.IsNullOrWhiteSpace(SavedKey), welcome });
+        Post(new { type = "settings", hotkey = Describe(hotkey), startup = StartsWithWindows(), hasKey = !string.IsNullOrWhiteSpace(SavedKey), welcome });
     }
 
     void OnPageMessage(JsonElement m)
@@ -240,12 +243,28 @@ class ScreenChat : Form
         }
     }
 
-    void Save(JsonElement m)
+    static bool StartsWithWindows()
+    {
+        using var run = Registry.CurrentUser.CreateSubKey(RunKey);
+        using var switches = Registry.CurrentUser.CreateSubKey(RunSwitchKey);
+        bool switchedOff = switches.GetValue("ScreenChat") is byte[] { Length: > 0 } b && b[0] % 2 == 1;
+        return run.GetValue("ScreenChat") != null && !switchedOff;
+    }
+
+    static void SetStartsWithWindows(bool on)
     {
         // Windows starts every program listed under this registry key when you sign in.
-        using (var run = Registry.CurrentUser.CreateSubKey(RunKey))
-            if (m.GetProperty("startup").GetBoolean()) run.SetValue("ScreenChat", $"\"{Environment.ProcessPath}\"");
-            else run.DeleteValue("ScreenChat", false);
+        using var run = Registry.CurrentUser.CreateSubKey(RunKey);
+        using var switches = Registry.CurrentUser.CreateSubKey(RunSwitchKey);
+        if (on) run.SetValue("ScreenChat", $"\"{Environment.ProcessPath}\"");
+        else run.DeleteValue("ScreenChat", false);
+        switches.DeleteValue("ScreenChat", false); // forget an old "off" from Task Manager, or it would win over this setting
+    }
+
+    void Save(JsonElement m)
+    {
+        // Only when it changed, so saving another setting in a debug run doesn't point Windows at the debug copy.
+        if (m.GetProperty("startup").GetBoolean() is var startup && startup != StartsWithWindows()) SetStartsWithWindows(startup);
         var key = m.GetProperty("key").GetString()?.Trim();
         if (!string.IsNullOrEmpty(key))
         {
@@ -277,7 +296,7 @@ class ScreenChat : Form
         var (chat, ai, act, screen) = (history, model, control, Screen.FromControl(this));
         var question = new BetaUserMessageParam { Content = content };
         List<BetaMessageParam> turn = [.. chat, question];
-        List<string> said = [];
+        List<string> said = [], did = [];
         bool opus = false;
         Exception? error = null;
         pending = null;
@@ -285,6 +304,7 @@ class ScreenChat : Form
         var token = stop.Token;
         Post(new { type = "busy", value = true });
         target = screen;
+        lastShot = null;
         // Written once per question, because changing the instructions halfway through can make the API reject the chat.
         string? screens = act && Screen.AllScreens.Length > 1 ? ScreenControl.DescribeScreens(screen) : null;
         using var bar = act ? new ControlBar(screen, $"Claude is using your PC.  Press {Describe(hotkey)} to stop.") : null;
@@ -314,7 +334,7 @@ class ScreenChat : Form
                     said.Add($"I paused after {MaxSteps} steps to keep the cost down. Say \"keep going\" if you want me to continue.");
                     break;
                 }
-                turn.Add(new BetaUserMessageParam { Content = await RunActions(resp.Content.Select(b => b.Value).OfType<BetaToolUseBlock>(), token) });
+                turn.Add(new BetaUserMessageParam { Content = await RunActions(resp.Content.Select(b => b.Value).OfType<BetaToolUseBlock>(), did, token) });
             }
         }
         catch (Exception) when (token.IsCancellationRequested) { said.Add("Stopped."); }
@@ -330,10 +350,9 @@ class ScreenChat : Form
         Post(new { type = "busy", value = false });
         if (error == null)
         {
-            // Only the words are kept. Old control screenshots would cost money on every later question, and plain text works with any model you switch to.
+            // Only the words, a list of the actions and the last screenshot are kept. The older screenshots would cost money on every later question, and plain text works with any model you switch to.
             var text = string.Join("\n", said);
-            history.Add(question);
-            history.Add(new BetaAssistantMessageParam { Content = text });
+            Remember(text);
             Post(new { type = "assistant", text, opus });
         }
         else if (error is AnthropicUnauthorizedException)
@@ -343,33 +362,63 @@ class ScreenChat : Form
             Post(new { type = "error", text = "Your API key is missing, expired or deleted. Paste a new one in Settings." });
             PostSettings(welcome: true);
         }
-        else Post(new { type = "error", text = error.Message });
+        else
+        {
+            if (did.Count > 0) Remember(string.Join("\n", [.. said, "(An error cut this answer short.)"])); // the actions still happened
+            Post(new { type = "error", text = error.Message });
+        }
         PostCost();
+
+        void Remember(string answer)
+        {
+            // This goes with the question, not the answer, so Claude doesn't start writing such lists instead of acting.
+            // It says that Claude saw the screen, because with only a list of clicks Claude decides it made its answer up.
+            if (did.Count > 0)
+            {
+                List<BetaContentBlockParam> remembered = [.. content];
+                if (lastShot != null) remembered.Add(new BetaImageBlockParam { Source = new BetaBase64ImageSource { Data = Convert.ToBase64String(lastShot), MediaType = MediaType.ImagePng } });
+                remembered.Add(new BetaTextBlockParam
+                {
+                    Text = "[Note from the app, not the user: you answered this using screen control on the user's PC. " +
+                        (lastShot != null ? "You saw the real screen in the screenshots you took along the way, and your answer is based on them. To save space only the last full screenshot is kept, shown above; earlier ones were removed. " : "") +
+                        "The screen may have changed since then. What you did, in order:\n" + string.Join("\n", did) + "]",
+                });
+                question = new BetaUserMessageParam { Content = remembered };
+            }
+            history.Add(question);
+            history.Add(new BetaAssistantMessageParam { Content = answer });
+        }
     }
 
     Screen target = Screen.PrimaryScreen!; // the screen Claude is looking at and clicking on
+    byte[]? lastShot; // the newest full screenshot Claude took while answering
 
     // Does what Claude asked, in order. After a failure the rest are skipped, because they were planned for a screen that didn't happen.
-    async Task<List<BetaContentBlockParam>> RunActions(IEnumerable<BetaToolUseBlock> calls, CancellationToken token)
+    async Task<List<BetaContentBlockParam>> RunActions(IEnumerable<BetaToolUseBlock> calls, List<string> did, CancellationToken token)
     {
         List<BetaContentBlockParam> results = [];
         bool failed = false;
         foreach (var call in calls)
         {
+            token.ThrowIfCancellationRequested();
+            var details = JsonSerializer.Serialize(call.Input);
+            var action = $"{call.Name} {(details.Length > 300 ? details[..300] + "..." : details)}";
             BetaToolResultBlockParamContent result;
             if (failed) result = "Not executed: an earlier computer action in this turn failed.";
             else
                 try
                 {
-                    token.ThrowIfCancellationRequested();
                     bool switching = call.Name == "switch_screen";
                     if (switching) target = ScreenControl.FindScreen(call.Input["screen"].GetInt32());
                     var png = await ScreenControl.Run(switching ? "screenshot" : call.Name, call.Input, target.Bounds, token);
+                    if (png != null && call.Name != "zoom") lastShot = png;
                     List<Block> blocks = [new BetaTextBlockParam { Text = "OK" + ScreenControl.ActiveWindowNote(target) }];
                     if (png != null) blocks.Add(new BetaImageBlockParam { Source = new BetaBase64ImageSource { Data = Convert.ToBase64String(png), MediaType = MediaType.ImagePng } });
                     result = blocks;
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException) { failed = true; result = $"Error: {ex.Message}"; }
+                catch (OperationCanceledException) { did.Add(action + " (stopped partway)"); throw; }
+                catch (Exception ex) { failed = true; result = $"Error: {ex.Message}"; }
+            did.Add(failed ? action + " (failed)" : action);
             var answer = new BetaToolResultBlockParam { ToolUseID = call.ID, Content = result, IsError = failed };
             results.Add(call.Name == "switch_screen" ? answer : answer with { ToolsetName = "computer" }); // the built-in tools need their set's name; ours has none
         }
@@ -390,6 +439,7 @@ class ScreenChat : Form
     }
 
     const string Prompt = "You help the user with whatever is on their screen. Be concise; the chat window is small. Reply in plain text without Markdown formatting. ";
+    const string ControlOffPrompt = "You can take new screenshots and use the user's mouse and keyboard only while screen control is on, and it is off right now. If they ask you to do something on the PC, tell them to click the arrow button next to the text box first. ";
     const string AdvisorPrompt = "Answer simple questions yourself. Only if a question is genuinely hard or you are unsure, consult the advisor once before answering.";
     const string ControlPrompt = "The user turned on screen control, so you can use their real Windows PC with the computer tools. Use them only when the request needs it; otherwise just answer. " +
         "Take a screenshot first, and do only what the user asked. " +
@@ -422,7 +472,7 @@ class ScreenChat : Form
                 : advised ? [new BetaAdvisorTool20260301 { Model = Advisor.Id, MaxUses = 1 }] : [],
             // Each control step resends the earlier screenshots; caching makes those repeats 10 to 40 times cheaper.
             CacheControl = act ? new BetaCacheControlEphemeral() : null,
-            System = Prompt + (act ? ControlPrompt + screens : advised ? AdvisorPrompt : ""),
+            System = Prompt + (act ? ControlPrompt + screens : ControlOffPrompt + (advised ? AdvisorPrompt : "")),
             Messages = messages,
         }, token);
     }
